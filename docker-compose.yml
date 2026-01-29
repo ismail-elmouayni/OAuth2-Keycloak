@@ -1,0 +1,167 @@
+version: '3.8'
+
+# ============================================================
+# Tutorial Auth — Full Stack
+#
+# Services:
+#   keycloak-db    → PostgreSQL (Keycloak's data store)
+#   keycloak       → Identity Provider
+#   nginx          → Reverse Proxy (entry point)
+#   oauth2-proxy   → Token Validation
+#   dotnet-backend → ASP.NET Core API
+#
+# Prerequisites:
+#   cd angular-app && npm install && ng build --configuration production
+#
+# Start:
+#   docker compose up -d
+#
+# Stop:
+#   docker compose down
+# ============================================================
+
+services:
+
+  # ============================================================
+  # Keycloak Database (PostgreSQL)
+  # Stores all realm data: users, roles, groups, clients, tokens
+  # ============================================================
+  keycloak-db:
+    image: postgres:16-alpine
+    container_name: tutorial-keycloak-db
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: ${KC_DB_PASSWORD}
+    volumes:
+      - keycloak-db-data:/var/lib/postgresql/data
+    networks:
+      - tutorial-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U keycloak -d keycloak"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ============================================================
+  # Keycloak — Identity Provider
+  #
+  # On first startup:
+  #   - Reads realm-config.json and creates the realm, clients,
+  #     roles, groups, and test users automatically
+  #   - Mounts the custom login theme
+  #
+  # The KC_FEATURES=organizations flag enables the Organizations
+  # feature needed for multi-tenant user management.
+  # ============================================================
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: tutorial-keycloak
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KC_DB_PASSWORD}
+
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+
+      KC_HOSTNAME: localhost
+      KC_HOSTNAME_PORT: 8080
+      KC_HTTP_ENABLED: "true"
+
+      # Enable Organizations feature (Keycloak 26)
+      KC_FEATURES: organizations
+    ports:
+      - "8080:8080"        # Admin console access
+    volumes:
+      # Custom login theme
+      - ./keycloak/themes/my-custom-theme:/opt/keycloak/themes/my-custom-theme:ro
+      # Realm configuration (auto-imported on first startup)
+      - ./keycloak/realm-config.json:/opt/keycloak/data/import/realm-config.json:ro
+    command: start-dev --import-realm
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+    networks:
+      - tutorial-network
+
+  # ============================================================
+  # Nginx — Reverse Proxy
+  #
+  # Entry point for all browser traffic.
+  # Serves Angular static files and routes /api/* through
+  # OAuth2-Proxy before forwarding to the backend.
+  #
+  # PREREQUISITE: Run "ng build --configuration production"
+  # inside angular-app/ before starting this service.
+  # ============================================================
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: tutorial-nginx
+    ports:
+      - "80:80"            # Main application port
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./angular-app/dist/angular-app/browser:/usr/share/nginx/html:ro
+    depends_on:
+      - oauth2-proxy
+      - dotnet-backend
+    networks:
+      - tutorial-network
+
+  # ============================================================
+  # OAuth2-Proxy — Token Validation Middleware
+  #
+  # Validates Bearer tokens against Keycloak's JWKS endpoint.
+  # Used by Nginx's auth_request directive to protect /api/* routes.
+  # ============================================================
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.6.0
+    container_name: tutorial-oauth2-proxy
+    ports:
+      - "4180:4180"        # Direct access for debugging
+    volumes:
+      - ./oauth2-proxy/oauth2-proxy.cfg:/etc/oauth2-proxy/oauth2-proxy.cfg:ro
+    command: ["/oauth2-proxy", "--config=/etc/oauth2-proxy/oauth2-proxy.cfg"]
+    depends_on:
+      - keycloak
+    networks:
+      - tutorial-network
+
+  # ============================================================
+  # ASP.NET Core — Backend API
+  #
+  # Protected endpoints that:
+  #   1. Validate the JWT token independently (defense-in-depth)
+  #   2. Extract user claims (name, email, roles, groups)
+  #   3. Return user data to the Angular frontend
+  # ============================================================
+  dotnet-backend:
+    build:
+      context: ./dotnet-backend/MyApi
+      dockerfile: Dockerfile
+    container_name: tutorial-dotnet-backend
+    environment:
+      Keycloak__Authority: "http://keycloak:8080/realms/tutorial-realm"
+      ASPNETCORE_URLS: "http://0.0.0.0:5000"
+    ports:
+      - "5000:5000"        # Direct access for debugging
+    depends_on:
+      - keycloak
+    networks:
+      - tutorial-network
+
+# ============================================================
+# Network: All containers communicate on this private network
+# ============================================================
+networks:
+  tutorial-network:
+    driver: bridge
+
+# ============================================================
+# Volume: Persistent storage for Keycloak's PostgreSQL database
+# ============================================================
+volumes:
+  keycloak-db-data:
+    driver: local

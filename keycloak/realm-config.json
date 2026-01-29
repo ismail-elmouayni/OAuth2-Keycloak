@@ -1,0 +1,145 @@
+{
+    "realm": "tutorial-realm",
+    "enabled": true,
+    "displayName": "Tutorial Realm",
+    "displayNameHtml": "<b>Tutorial</b> Realm",
+    "loginTheme": "my-custom-theme",
+    "accountTheme": "my-custom-theme",
+
+    "accessTokenLifespan": 300,
+    "ssoSessionIdleTimeout": 3600,
+    "ssoSessionMaxLifespan": 86400,
+
+    "registrationAllowed": true,
+    "resetPasswordAllowed": true,
+    "rememberMeAllowed": true,
+
+    "bruteForceDetectionEnabled": true,
+    "loginMaximumDuration": 3600,
+    "maxLoginAttempts": 5,
+    "minimumInterval": 60,
+    "waitIncrementSeconds": 120,
+    "maxTimeIncrementSeconds": 900,
+
+    "clients": [
+        {
+            "clientId": "angular-app",
+            "name": "Angular Tutorial App",
+            "description": "The Angular frontend application",
+            "enabled": true,
+            "clientType": "public",
+            "standardFlowEnabled": true,
+            "implicitFlowEnabled": false,
+            "directAccessGrantsEnabled": false,
+            "serviceAccountsEnabled": false,
+            "redirectUris": [
+                "http://localhost/*",
+                "http://localhost:4200/*"
+            ],
+            "webOrigins": [
+                "http://localhost",
+                "http://localhost:4200"
+            ]
+        },
+        {
+            "clientId": "dotnet-api",
+            "name": "ASP.NET Core API",
+            "description": "The backend API service",
+            "enabled": true,
+            "clientType": "confidential",
+            "standardFlowEnabled": false,
+            "serviceAccountsEnabled": true,
+            "secret": "dotnet-api-secret-change-in-production"
+        },
+        {
+            "clientId": "oauth2-proxy-client",
+            "name": "OAuth2 Proxy",
+            "description": "Token validation proxy service",
+            "enabled": true,
+            "clientType": "confidential",
+            "standardFlowEnabled": true,
+            "redirectUris": [
+                "http://localhost:4180/oauth2/callback",
+                "http://localhost/oauth2/callback"
+            ],
+            "webOrigins": [
+                "http://localhost:4180",
+                "http://localhost"
+            ],
+            "secret": "oauth2-proxy-secret-change-in-production"
+        }
+    ],
+
+    "roles": {
+        "realm": [
+            {
+                "name": "admin",
+                "description": "Full system administrator with all permissions"
+            },
+            {
+                "name": "developer",
+                "description": "Software developer with read/write access"
+            },
+            {
+                "name": "manager",
+                "description": "Project manager who can manage teams"
+            },
+            {
+                "name": "viewer",
+                "description": "Read-only access to resources"
+            }
+        ]
+    },
+
+    "groups": [
+        {
+            "name": "Developers",
+            "realmRoles": ["developer", "viewer"]
+        },
+        {
+            "name": "Managers",
+            "realmRoles": ["manager"]
+        },
+        {
+            "name": "QA-Team",
+            "realmRoles": ["viewer"]
+        }
+    ],
+
+    "users": [
+        {
+            "username": "testuser",
+            "email": "testuser@tutorial.com",
+            "emailVerified": true,
+            "enabled": true,
+            "firstName": "John",
+            "lastName": "Doe",
+            "credentials": [
+                {
+                    "type": "password",
+                    "value": "Password123!",
+                    "temporary": false
+                }
+            ],
+            "realmRoles": ["developer", "viewer"],
+            "groups": ["Developers"]
+        },
+        {
+            "username": "adminuser",
+            "email": "admin@tutorial.com",
+            "emailVerified": true,
+            "enabled": true,
+            "firstName": "Jane",
+            "lastName": "Smith",
+            "credentials": [
+                {
+                    "type": "password",
+                    "value": "Password123!",
+                    "temporary": false
+                }
+            ],
+            "realmRoles": ["admin", "manager", "developer"],
+            "groups": ["Developers", "Managers"]
+        }
+    ]
+}

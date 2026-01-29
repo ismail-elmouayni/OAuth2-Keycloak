@@ -1,0 +1,118 @@
+<div class="dashboard-container">
+
+  <!-- Header -->
+  <header class="dashboard-header">
+    <div class="header-content">
+      <div class="header-left">
+        <h1 class="app-title">Tutorial Auth</h1>
+        <span class="app-subtitle">Secured with Keycloak + OAuth2-Proxy</span>
+      </div>
+      <button class="btn-logout" (click)="logout()">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/>
+          <path d="M16 17l5-5-5-5M21 12H9"/>
+        </svg>
+        Logout
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Content -->
+  <main class="dashboard-main">
+
+    <!-- Card 1: User Profile (from Keycloak Token) -->
+    <section class="card">
+      <div class="card-header">
+        <h2>User Profile</h2>
+        <span class="badge badge-keycloak">From ID Token</span>
+      </div>
+
+      <div class="profile-section">
+        <div class="avatar">{{ userName.charAt(0).toUpperCase() }}</div>
+        <div class="profile-details">
+          <div class="detail-row">
+            <span class="detail-label">Name</span>
+            <span class="detail-value">{{ userName }}</span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">Email</span>
+            <span class="detail-value">{{ userEmail }}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Roles -->
+      <div class="divider"></div>
+      <div class="tag-section">
+        <h3 class="section-title">Roles</h3>
+        <div class="tags" *ngIf="realmRoles.length > 0">
+          <span class="tag tag-role" *ngFor="let role of realmRoles">{{ role }}</span>
+        </div>
+        <p class="empty-state" *ngIf="realmRoles.length === 0">No roles assigned</p>
+      </div>
+
+      <!-- Groups -->
+      <div class="divider"></div>
+      <div class="tag-section">
+        <h3 class="section-title">Groups</h3>
+        <div class="tags" *ngIf="userGroups.length > 0">
+          <span class="tag tag-group" *ngFor="let group of userGroups">{{ group }}</span>
+        </div>
+        <p class="empty-state" *ngIf="userGroups.length === 0">
+          No groups in token — see Step 8.3 to configure the groups mapper in Keycloak.
+        </p>
+      </div>
+    </section>
+
+    <!-- Card 2: Backend API Call -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Backend API</h2>
+        <span class="badge badge-backend">ASP.NET Core 9</span>
+      </div>
+
+      <p class="card-description">
+        Click the button below to call the backend API. This demonstrates that the Bearer token
+        is correctly forwarded through Nginx and OAuth2-Proxy to the ASP.NET Core service,
+        where it is validated and decoded.
+      </p>
+
+      <div class="btn-group">
+        <button class="btn btn-primary" (click)="callBackendApi()" [disabled]="isLoadingApi">
+          {{ isLoadingApi ? 'Loading...' : 'Get Profile from Backend' }}
+        </button>
+        <button class="btn btn-secondary" (click)="callAdminEndpoint()">
+          Test Admin Endpoint
+        </button>
+      </div>
+
+      <!-- Success Response -->
+      <div class="api-response" *ngIf="backendProfile">
+        <h4>Backend confirmed your identity:</h4>
+        <div class="detail-row"><span class="detail-label">Name</span><span class="detail-value">{{ backendProfile.name }}</span></div>
+        <div class="detail-row"><span class="detail-label">Email</span><span class="detail-value">{{ backendProfile.email }}</span></div>
+        <div class="detail-row"><span class="detail-label">Roles</span><span class="detail-value">{{ backendProfile.roles.join(', ') || 'None' }}</span></div>
+        <div class="detail-row"><span class="detail-label">Groups</span><span class="detail-value">{{ backendProfile.groups.join(', ') || 'None' }}</span></div>
+      </div>
+
+      <!-- Error -->
+      <div class="api-error" *ngIf="apiError">
+        <p>{{ apiError }}</p>
+      </div>
+    </section>
+
+    <!-- Card 3: Raw Token (Debug) -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Raw ID Token Claims</h2>
+        <span class="badge badge-debug">Debug</span>
+      </div>
+      <p class="card-description">
+        The complete decoded ID token from Keycloak. Every claim is visible here,
+        including roles, groups, and metadata.
+      </p>
+      <pre class="token-display">{{ rawTokenClaims }}</pre>
+    </section>
+
+  </main>
+</div>
