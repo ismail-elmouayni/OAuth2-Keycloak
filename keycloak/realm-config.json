@@ -12,14 +12,7 @@
 
     "registrationAllowed": true,
     "resetPasswordAllowed": true,
-    "rememberMeAllowed": true,
-
-    "bruteForceDetectionEnabled": true,
-    "loginMaximumDuration": 3600,
-    "maxLoginAttempts": 5,
-    "minimumInterval": 60,
-    "waitIncrementSeconds": 120,
-    "maxTimeIncrementSeconds": 900,
+    "rememberMe": true,
 
     "clients": [
         {
@@ -27,7 +20,7 @@
             "name": "Angular Tutorial App",
             "description": "The Angular frontend application",
             "enabled": true,
-            "clientType": "public",
+            "publicClient": true,
             "standardFlowEnabled": true,
             "implicitFlowEnabled": false,
             "directAccessGrantsEnabled": false,
@@ -46,7 +39,7 @@
             "name": "ASP.NET Core API",
             "description": "The backend API service",
             "enabled": true,
-            "clientType": "confidential",
+            "publicClient": false,
             "standardFlowEnabled": false,
             "serviceAccountsEnabled": true,
             "secret": "dotnet-api-secret-change-in-production"
@@ -56,7 +49,7 @@
             "name": "OAuth2 Proxy",
             "description": "Token validation proxy service",
             "enabled": true,
-            "clientType": "confidential",
+            "publicClient": false,
             "standardFlowEnabled": true,
             "redirectUris": [
                 "http://localhost:4180/oauth2/callback",

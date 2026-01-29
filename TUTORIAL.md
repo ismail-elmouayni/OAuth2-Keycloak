@@ -36,6 +36,7 @@
     - [Configure Keycloak (Groups Mapper + Organization)](#123-configure-keycloak-groups-mapper--organization)
     - [Test the Complete Flow](#124-test-the-complete-flow)
 13. [Troubleshooting Guide](#13-troubleshooting-guide)
+    - [Configuration Updates & Fixes (Angular 19 / Keycloak 26)](#131-configuration-updates--fixes-angular-19--keycloak-26)
 14. [Production Considerations](#14-production-considerations)
 
 ---
@@ -62,9 +63,13 @@ This tutorial walks you through building a complete authentication and authoriza
 - An ASP.NET Core API that receives and validates the Bearer token forwarded through OAuth2-Proxy
 - Everything running locally with a single `docker compose up` command
 
+> **⚠️ Important:** If you're using Angular 19 and Keycloak 26, please review [Section 13.1: Configuration Updates & Fixes](#131-configuration-updates--fixes-angular-19--keycloak-26) after completing the tutorial. This section documents critical configuration changes needed for the latest versions.
+
 ---
 
 ## 2. Architecture Overview
+
+**Before diving into implementation:** Understanding how all components work together is crucial. This section explains the complete authentication flow and data flow through the system.
 
 ### System Diagram
 
@@ -119,19 +124,232 @@ This tutorial walks you through building a complete authentication and authoriza
 └─────────────────────┘
 ```
 
-### Request Flow (Step by Step)
+### Complete Authentication Flow (Step by Step)
 
-1. **User visits** `http://localhost` — Nginx serves the Angular application.
-2. **Angular checks SSO** — It silently asks Keycloak "is this user already logged in?" using an iframe-free check.
-3. **Not logged in?** — Angular redirects the user to Keycloak's custom login page.
-4. **User enters credentials** — Keycloak validates them, creates JWT tokens, and redirects back to Angular.
-5. **Angular decodes the ID token** — It extracts `name`, `email`, `roles`, and `groups` directly from the token.
-6. **User clicks "Get Profile from Backend"** — Angular sends `GET /api/user/profile` with the Bearer token in the `Authorization` header.
-7. **Nginx receives the API request** — It delegates auth validation to OAuth2-Proxy via `auth_request`.
-8. **OAuth2-Proxy validates the token** — It checks the signature against Keycloak's public keys (JWKS endpoint).
-9. **Token is valid** — Nginx forwards the request (with the Bearer token) to the ASP.NET Core backend.
-10. **ASP.NET Core validates the token again** (defense-in-depth) — It extracts user claims and returns the profile.
-11. **Angular displays the backend response** — Proving the token traveled the full stack successfully.
+This is the complete flow from first visit to successful API call. Understanding this is key to debugging issues.
+
+#### Phase 1: Initial Visit & SSO Check
+
+**1. User visits `http://localhost`**
+```
+Browser → Nginx (port 80)
+- Nginx serves index.html + JS bundles from /usr/share/nginx/html
+- Browser loads Angular application
+```
+
+**2. Angular's `main.ts` executes BEFORE any components load**
+```typescript
+keycloakService.init({
+  config: { url: 'http://localhost:8080', realm: 'tutorial-realm', ... },
+  initOptions: { onLoad: 'check-sso', checkLoginIframe: false }
+})
+```
+
+**What `check-sso` does:**
+- Angular makes a silent CORS request to Keycloak: `GET http://localhost:8080/realms/tutorial-realm/protocol/openid-connect/auth?...`
+- Keycloak checks if a session cookie exists (`KC_RESTART`, `AUTH_SESSION_ID`)
+- **If session exists:** Keycloak issues tokens immediately, redirects back with tokens in URL fragment
+- **If no session:** Returns "not authenticated" without redirecting — app loads normally
+
+**3. User navigates to `/dashboard`**
+```typescript
+// In app.routes.ts
+{ path: 'dashboard', component: DashboardComponent, canActivate: [authGuard] }
+```
+
+- Angular calls `authGuard()` before rendering the component
+- `authGuard()` checks `keycloakService.isLoggedIn()`
+- **If false:** Calls `keycloakService.login()` → redirects to Keycloak
+
+#### Phase 2: Login Process
+
+**4. User redirected to Keycloak's login page**
+```
+Browser → http://localhost:8080/realms/tutorial-realm/protocol/openid-connect/auth?
+  client_id=angular-app&
+  redirect_uri=http://localhost/dashboard&
+  response_type=code&
+  scope=openid profile email
+```
+
+- Keycloak shows custom login theme (my-custom-theme)
+- User enters credentials: `testuser` / `Password123!`
+
+**5. Keycloak validates credentials**
+```
+Keycloak checks:
+1. Does user 'testuser' exist? ✓
+2. Is password correct? ✓
+3. Is user enabled? ✓
+4. Does user belong to any groups? ✓ (Developers)
+5. What roles does user have? ✓ (developer, viewer)
+```
+
+**6. Keycloak issues tokens**
+
+Keycloak generates three tokens:
+- **Access Token** (JWT, ~2KB) — Used for API calls, contains roles/groups, expires in 5 minutes
+- **ID Token** (JWT, ~1KB) — Contains user profile info (name, email), used by frontend
+- **Refresh Token** (opaque string) — Used to get new access tokens without re-login, expires in 30 minutes
+
+**7. Redirect back to Angular**
+```
+Browser redirected to:
+http://localhost/dashboard#
+  state=abc123&
+  session_state=xyz789&
+  code=eyJhbGc...
+
+Angular's Keycloak adapter:
+1. Extracts authorization code from URL fragment
+2. Exchanges code for tokens via POST to Keycloak's token endpoint
+3. Stores tokens in memory (NOT localStorage — security best practice)
+4. Removes code from URL (clean URL: http://localhost/dashboard)
+5. Marks user as authenticated
+```
+
+#### Phase 3: API Call with Token Validation
+
+**8. User clicks button to fetch backend data**
+```typescript
+// In dashboard.component.ts
+this.apiService.getUserProfile().subscribe(...)
+
+// apiService makes the call
+this.http.get<BackendUserProfile>('/api/user/profile')
+```
+
+**9. HTTP Interceptor automatically adds token**
+```typescript
+// authInterceptor runs BEFORE the request is sent
+keycloakService.updateToken(30)  // Refresh if expiring within 30 seconds
+  .then(() => {
+    const token = keycloakService.getToken()  // Get current access token
+    // Clone request and add Authorization header
+    req.clone({ setHeaders: { 'Authorization': `Bearer ${token}` } })
+  })
+```
+
+**10. Request reaches Nginx**
+```nginx
+# Nginx receives:
+GET /api/user/profile HTTP/1.1
+Host: localhost
+Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCIgOi...
+
+# Nginx config triggers:
+location /api/ {
+    auth_request /_oauth2_auth;  # ← Security checkpoint
+    ...
+}
+```
+
+**11. Nginx makes internal sub-request to OAuth2-Proxy**
+```nginx
+# Internal request (not visible to client):
+GET /_oauth2_auth HTTP/1.1
+Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCIgOi...
+
+# Routes to:
+http://oauth2-proxy:4180/oauth2/auth
+```
+
+**12. OAuth2-Proxy validates the token**
+```
+OAuth2-Proxy performs these checks:
+
+1. Extract token from Authorization header
+2. Check token format (must be valid JWT)
+3. Fetch Keycloak's public keys:
+   GET http://keycloak:8080/realms/tutorial-realm/protocol/openid-connect/certs
+4. Verify token signature using RSA256 + public key
+5. Check token expiration (exp claim)
+6. Verify issuer matches: http://localhost:8080/realms/tutorial-realm
+7. Verify audience (aud claim) includes our client
+
+Result: ✓ Token valid → Return HTTP 200 to Nginx
+```
+
+**13. Nginx forwards request to backend**
+```nginx
+# OAuth2-Proxy returned 200, so continue with proxy_pass:
+proxy_pass http://dotnet-backend:5000;
+proxy_set_header Authorization $http_authorization;  # Forward original token
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+```
+
+**14. ASP.NET Core validates token again (defense-in-depth)**
+```csharp
+// Program.cs configured JWT validation:
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options => {
+        options.Authority = "http://keycloak:8080/realms/tutorial-realm";
+        // ASP.NET fetches JWKS and validates signature independently
+    });
+
+// UserController.cs has [Authorize] attribute:
+[HttpGet("profile")]
+[Authorize]  // ← Triggers JWT validation
+public IActionResult GetProfile()
+{
+    var name = User.FindFirst(ClaimTypes.Name)?.Value;
+    var email = User.FindFirst(ClaimTypes.Email)?.Value;
+    var roles = User.FindAll(ClaimTypes.Role).Select(c => c.Value).ToList();
+    // ...
+}
+```
+
+**15. Backend returns response**
+```json
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  "name": "John Doe",
+  "email": "testuser@tutorial.com",
+  "roles": ["developer", "viewer"],
+  "groups": ["Developers"],
+  "claims": [...]
+}
+```
+
+**16. Response travels back through the stack**
+```
+ASP.NET Core → Nginx → Angular HTTP Client → Dashboard Component → UI Update
+```
+
+**17. Angular displays the data**
+```typescript
+this.apiService.getUserProfile().subscribe(profile => {
+  this.backendProfile = profile;  // Component displays: "Backend says your name is: John Doe"
+});
+```
+
+### Token Lifecycle & Refresh
+
+**What happens when the access token expires?**
+
+Access tokens typically expire in 5-15 minutes. Here's how automatic refresh works:
+
+```typescript
+// In authInterceptor, BEFORE every API call:
+keycloakService.updateToken(30)  // "Refresh if expiring within 30 seconds"
+
+// Keycloak library checks:
+if (tokenExpiresIn < 30 seconds) {
+  // Make background request to Keycloak:
+  POST http://localhost:8080/realms/tutorial-realm/protocol/openid-connect/token
+  Body: grant_type=refresh_token&refresh_token=xxx
+
+  // Keycloak validates refresh token and issues new tokens
+  // New access token replaces the old one in memory
+}
+
+// Then the API call proceeds with the fresh token
+```
+
+**Important:** The user NEVER sees this happening — it's completely transparent. The only time they need to log in again is if the refresh token expires (typically 30 minutes of inactivity).
 
 ---
 
@@ -1015,7 +1233,14 @@ Groups and organizations are configured **after** Keycloak starts. The realm imp
 
 ## 7. Step 3 — Angular Application Code
 
+> **Understanding Angular's Role:** Angular is a TypeScript-based frontend framework that runs entirely in the browser. In this tutorial, Angular handles three critical tasks:
+> 1. **Authentication Flow** - Redirects users to Keycloak for login, receives tokens, and stores them
+> 2. **Protected Routing** - Uses guards to prevent unauthorized access to certain pages
+> 3. **API Communication** - Automatically attaches Bearer tokens to HTTP requests to the backend
+
 ### 7.1 Environment Configuration
+
+**What are environment files?** Angular uses environment files to separate configuration for different deployment stages (development vs. production). This allows you to use `localhost:8080` for Keycloak during development but switch to `https://auth.yourdomain.com` in production without changing your code.
 
 Create `angular-app/src/environments/environment.ts`:
 
@@ -1052,6 +1277,16 @@ export const environment = {
 ---
 
 ### 7.2 Keycloak Initialization (main.ts)
+
+**Why initialize Keycloak before Angular?** We need to know the user's authentication status BEFORE Angular loads any components or routes. If we initialized Keycloak after Angular started, protected routes might briefly show "Access Denied" or flicker during the SSO check.
+
+**The initialization flow:**
+1. **`main.ts` runs first** (before any Angular components load)
+2. **Keycloak checks if user is logged in** (`check-sso` option)
+   - Looks for an existing Keycloak session via cookies
+   - If found → silently logs the user in (no redirect)
+   - If not found → continues without authentication (login happens when accessing protected routes)
+3. **Only after Keycloak is ready** → Angular bootstraps and renders the app
 
 Replace the contents of `angular-app/src/main.ts`:
 
@@ -1115,6 +1350,17 @@ keycloakService
 
 ### 7.3 Authentication Guard
 
+**What is a Route Guard?** In Angular, a route guard is a function that determines whether navigation to a route should be allowed. Think of it as a bouncer at a nightclub door — it checks if you're authorized before letting you in.
+
+**How the auth guard works:**
+1. **User tries to navigate** to a protected route (e.g., `/dashboard`)
+2. **Angular calls `authGuard()`** before rendering the component
+3. **If logged in** → returns `true` → user sees the dashboard
+4. **If NOT logged in** → calls `keycloakService.login()` → redirects to Keycloak's login page
+5. **After successful login** → Keycloak redirects back to the original route (e.g., `/dashboard`)
+
+**Key benefit:** Your component code stays clean — you don't need to check authentication status in every component. The guard handles it automatically.
+
 Create `angular-app/src/app/guards/auth.guard.ts`:
 
 ```typescript
@@ -1150,6 +1396,31 @@ export const authGuard: CanActivateFn = (): boolean => {
 ---
 
 ### 7.4 HTTP Interceptor (Auto-attach Bearer Token)
+
+**What is an HTTP Interceptor?** An interceptor sits between your code making HTTP requests and the actual network call. It can modify requests before they're sent and responses before your code receives them. Think of it as middleware for HTTP calls.
+
+**Why use an interceptor for authentication?**
+Without an interceptor, every API call would need this code:
+```typescript
+// WITHOUT interceptor (repetitive, error-prone)
+this.http.get('/api/user/profile', {
+  headers: { 'Authorization': `Bearer ${token}` }
+});
+```
+
+With an interceptor, you just write:
+```typescript
+// WITH interceptor (clean, automatic)
+this.http.get('/api/user/profile');  // Token added automatically!
+```
+
+**Token refresh logic:**
+- JWT tokens expire (typically 5-15 minutes)
+- The interceptor calls `updateToken(30)` before each API request
+- This checks: "Will the token expire in the next 30 seconds?"
+- If yes → automatically refreshes the token using Keycloak's refresh token
+- If no → uses the existing token
+- **Result:** Your API calls never fail due to expired tokens
 
 Create `angular-app/src/app/interceptors/auth.interceptor.ts`:
 
@@ -2199,7 +2470,54 @@ ENTRYPOINT ["dotnet", "MyApi.dll"]
 
 ## 9. Step 5 — OAuth2-Proxy Configuration
 
-OAuth2-Proxy acts as a **token validator** between Nginx and your backend. When Nginx receives an API request, it asks OAuth2-Proxy: "Is this Bearer token valid?" OAuth2-Proxy checks the token's signature against Keycloak's public keys (JWKS endpoint). If valid, it returns HTTP 200; otherwise, HTTP 401.
+**What is OAuth2-Proxy?** OAuth2-Proxy is a reverse proxy that validates OAuth2/OIDC tokens. It sits between your reverse proxy (Nginx) and your backend, acting as a security checkpoint.
+
+**Why use OAuth2-Proxy?**
+In production systems, you should validate tokens at multiple layers (defense-in-depth):
+1. **Frontend validation** - Quick client-side checks (not secure, can be bypassed)
+2. **OAuth2-Proxy validation** - First server-side check (prevents most attacks)
+3. **Backend validation** - Final check in your application code
+
+**How OAuth2-Proxy works:**
+```
+┌─────────────────────────────────────────────────────────────┐
+│  1. Nginx receives API request with Bearer token            │
+│     GET /api/user/profile                                   │
+│     Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5...       │
+└────────────────────┬────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────┐
+│  2. Nginx calls OAuth2-Proxy via auth_request               │
+│     Internal request to: http://oauth2-proxy:4180/oauth2/auth│
+└────────────────────┬────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────┐
+│  3. OAuth2-Proxy validates the token:                       │
+│     - Extracts token from Authorization header              │
+│     - Fetches Keycloak's public keys (JWKS)                 │
+│     - Verifies token signature (RSA256)                     │
+│     - Checks expiration time                                │
+│     - Validates issuer matches Keycloak realm               │
+└────────────────────┬────────────────────────────────────────┘
+                     │
+        ┌────────────┴────────────┐
+        │                         │
+        ▼                         ▼
+   [VALID]                   [INVALID]
+  HTTP 200                   HTTP 401
+        │                         │
+        │                         │
+        ▼                         ▼
+┌──────────────┐         ┌──────────────┐
+│ Nginx        │         │ Nginx        │
+│ forwards to  │         │ returns 401  │
+│ backend      │         │ to client    │
+└──────────────┘         └──────────────┘
+```
+
+**Configuration explained line-by-line:**
 
 Create `oauth2-proxy/oauth2-proxy.cfg`:
 
@@ -2242,11 +2560,101 @@ set_xauthority = true
 set_authorization_header = true
 ```
 
+**Line-by-line breakdown:**
+
+| Configuration | Purpose | Notes |
+|--------------|---------|-------|
+| `provider = "openid-connect"` | Tells OAuth2-Proxy we're using OpenID Connect (OIDC) protocol | Keycloak supports OIDC, which extends OAuth2 with user identity info |
+| `client_id = "oauth2-proxy-client"` | The client ID registered in Keycloak | Must exactly match the client created in `realm-config.json` |
+| `client_secret = "..."` | Secret key for this client | Like a password — Keycloak uses this to verify OAuth2-Proxy's identity |
+| `oidc_issuer_url = "http://keycloak:8080/..."` | Base URL for Keycloak's realm | OAuth2-Proxy fetches the JWKS (public keys) from `{issuer}/.well-known/openid-configuration` |
+| `cookie_secret = "..."` | Encryption key for session cookies | Must be 16, 24, or 32 bytes. Change this in production! |
+| `http_bind_address = ":4180"` | Port OAuth2-Proxy listens on | Nginx will make internal requests to this port |
+| `email_domain = ["*"]` | Allow users from any email domain | In production, restrict to your org: `["yourcompany.com"]` |
+| `set_authorization_header = true` | Forward the Authorization header to backend | The backend receives the original Bearer token for its own validation |
+
+**Security note:** The `client_secret` here authenticates OAuth2-Proxy itself to Keycloak. It's different from the Bearer tokens that users send — those are validated using public key cryptography (JWKS).
+
 ---
 
 ## 10. Step 6 — Nginx Reverse Proxy
 
-Nginx is the **single entry point** for all HTTP traffic. It serves the Angular app and routes API requests through OAuth2-Proxy for token validation.
+**What is a Reverse Proxy?** A reverse proxy sits in front of your backend servers and forwards client requests to them. Unlike a forward proxy (which represents clients), a reverse proxy represents servers.
+
+**Why use Nginx as a reverse proxy?**
+1. **Single entry point** - All traffic goes through one place (port 80), making security and monitoring easier
+2. **Static file serving** - Nginx serves Angular files efficiently (faster than Node.js or ASP.NET)
+3. **Request routing** - Routes `/api/*` to backend, everything else to Angular
+4. **Token validation integration** - Uses `auth_request` to validate tokens before forwarding
+5. **Performance** - Handles caching, compression, and thousands of concurrent connections
+
+**The request flow through Nginx:**
+
+```
+User Request Flow:
+
+┌─────────────────────────────────────────────────────────────┐
+│  User navigates to: http://localhost/dashboard              │
+└────────────────────┬────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────┐
+│  Nginx checks: Does /dashboard match a specific location?   │
+│  - /api/* ? No                                              │
+│  - Static file (.js, .css)? No                             │
+│  - Falls through to location / (catch-all)                  │
+└────────────────────┬────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────┐
+│  location / { try_files $uri /index.html; }                 │
+│  - Try to find file at /usr/share/nginx/html/dashboard      │
+│  - File doesn't exist → serve index.html instead           │
+│  - Angular's router sees /dashboard and renders component   │
+└─────────────────────────────────────────────────────────────┘
+
+API Request Flow:
+
+┌─────────────────────────────────────────────────────────────┐
+│  Angular makes API call:                                    │
+│  GET http://localhost/api/user/profile                      │
+│  Authorization: Bearer eyJhbGciOiJSUzI1NiIs...              │
+└────────────────────┬────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────┐
+│  Nginx: location /api/ matches!                             │
+│  Step 1: Execute auth_request /_oauth2_auth                 │
+└────────────────────┬────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────┐
+│  Internal request to OAuth2-Proxy:                          │
+│  GET http://oauth2-proxy:4180/oauth2/auth                   │
+│  (Authorization header is forwarded)                        │
+└────────────────────┬────────────────────────────────────────┘
+                     │
+        ┌────────────┴────────────┐
+        │                         │
+        ▼                         ▼
+   [200 OK]                  [401 Unauthorized]
+        │                         │
+        ▼                         ▼
+┌──────────────┐         ┌──────────────────────┐
+│ Step 2:      │         │ Return 401 to client │
+│ proxy_pass   │         │ with JSON error      │
+│ to backend   │         └──────────────────────┘
+└──────┬───────┘
+       │
+       ▼
+┌─────────────────────────────────────────┐
+│ Backend receives:                        │
+│ GET http://dotnet-backend:5000/api/...  │
+│ Authorization: Bearer (original token)   │
+│ Host: localhost                          │
+│ X-Real-IP: 172.18.0.1                   │
+└─────────────────────────────────────────┘
+```
 
 Create `nginx/nginx.conf`:
 
@@ -2370,6 +2778,113 @@ http {
     }
 }
 ```
+
+**Detailed Nginx Configuration Breakdown:**
+
+### Core Directives Explained
+
+| Directive | Purpose | Why It Matters |
+|-----------|---------|----------------|
+| `events { worker_connections 1024; }` | Max simultaneous connections per worker process | 1024 is good for development. Production might use 4096+ |
+| `include /etc/nginx/mime.types;` | Maps file extensions to content types | Ensures `.js` files are served as `application/javascript`, not plain text |
+| `default_type application/octet-stream;` | Fallback content type for unknown files | Browser treats them as downloadable files |
+| `sendfile on;` | Use OS-level file sending (bypass user space) | Dramatically improves performance for static files |
+| `server_tokens off;` | Hide Nginx version in HTTP headers | Security best practice — don't leak version info to attackers |
+
+### Location Blocks — How Nginx Routes Requests
+
+**1. `location / { try_files $uri /index.html; }`**
+
+This is the **SPA fallback pattern** — critical for Angular routing to work:
+
+```
+Request: GET /dashboard
+1. Nginx looks for file: /usr/share/nginx/html/dashboard → Not found
+2. Falls back to: /usr/share/nginx/html/index.html → Found! Serve this
+3. Browser loads index.html → Angular boots → Angular router sees /dashboard → Renders DashboardComponent
+```
+
+**Without this:** Navigating directly to `/dashboard` would return 404. Angular routing only works if `index.html` is served for all non-file routes.
+
+**2. `location ~* \.(css|js|png|...)$ { expires 1y; }`**
+
+This matches **static asset files** using a regex (`~*` means case-insensitive):
+
+```
+Request: GET /main-2FXKYS2T.js
+1. Matches the regex (ends with .js)
+2. Nginx adds headers:
+   Cache-Control: public, immutable
+   Expires: [1 year from now]
+3. Browser caches the file for 1 year
+```
+
+**Why 1 year?** Angular uses content hashing — `main-2FXKYS2T.js` will never change. If the code changes, Angular generates a new filename like `main-ABC123XY.js`. This allows aggressive caching without stale content issues.
+
+**3. `location /api/ { auth_request /_oauth2_auth; }`**
+
+The **token validation flow** — this is where security happens:
+
+```nginx
+location /api/ {
+    auth_request /_oauth2_auth;  # 1. Sub-request to validate token
+    error_page 401 = @oauth2_failed;  # 2. If validation fails
+    proxy_pass http://dotnet-backend:5000;  # 3. If validation succeeds
+    proxy_set_header Authorization $http_authorization;  # Forward original token
+}
+```
+
+**What `auth_request` does:**
+- Makes an **internal sub-request** to `/_oauth2_auth` BEFORE forwarding to the backend
+- If sub-request returns 200 → continue with `proxy_pass`
+- If sub-request returns 401/403 → trigger `error_page 401`
+- The original request is paused until the sub-request completes
+
+**Key point:** The backend NEVER sees invalid tokens because OAuth2-Proxy blocks them first.
+
+**4. `location = /_oauth2_auth { internal; }`**
+
+This is the **authentication endpoint** that validates tokens:
+
+```nginx
+location = /_oauth2_auth {
+    internal;  # CRITICAL: Only accessible via auth_request, not from external clients
+    proxy_pass http://oauth2-proxy:4180/oauth2/auth;
+    proxy_pass_header Authorization;  # Forward the Bearer token
+}
+```
+
+**Why `internal`?** Without it, anyone could call `http://localhost/_oauth2_auth` directly to check if tokens are valid. The `internal` directive makes this location only accessible from within Nginx (via `auth_request`).
+
+**5. `location @oauth2_failed { return 401 '{"error":...}'; }`**
+
+This is a **named location** (indicated by `@`) — used for error handling:
+
+```nginx
+location @oauth2_failed {
+    default_type application/json;
+    return 401 '{"error":"Unauthorized","message":"A valid Bearer token is required."}';
+}
+```
+
+**Why return JSON?** By default, Nginx returns an HTML error page. Since this is an API, Angular expects JSON. This custom handler ensures Angular can parse the error response and show a proper message to the user.
+
+### Proxy Headers Explained
+
+When Nginx forwards requests to the backend, it adds these headers:
+
+| Header | Value | Purpose |
+|--------|-------|---------|
+| `Authorization` | `$http_authorization` | Forwards the original Bearer token so the backend can validate it again (defense-in-depth) |
+| `Host` | `$host` | Tells the backend what domain was requested (e.g., `localhost`) |
+| `X-Real-IP` | `$remote_addr` | The actual client's IP address (important for rate limiting, logging) |
+| `X-Forwarded-For` | `$proxy_add_x_forwarded_for` | Chain of proxy IPs the request passed through |
+| `X-Forwarded-Proto` | `$scheme` | Whether the original request was `http` or `https` (important for redirect logic) |
+
+**Why does the backend need these?**
+- **Logging:** Record the real client IP, not Nginx's internal IP
+- **Security:** Validate the token again (don't trust the proxy alone)
+- **Application logic:** Detect if behind HTTPS for redirect URLs, CORS, etc.
 
 ---
 
@@ -2754,6 +3269,311 @@ docker exec -it tutorial-keycloak bash
 # Test if backend is reachable from Nginx's network
 docker exec tutorial-nginx wget -qO- http://dotnet-backend:5000/api/user/profile
 ```
+
+---
+
+## 13.1. Configuration Updates & Fixes (Angular 19 / Keycloak 26)
+
+This section documents important configuration updates and fixes needed when using the latest versions of Angular 19 and Keycloak 26. These fixes address compatibility issues and deprecated configurations.
+
+### A. Angular Configuration Fixes
+
+#### 1. Disable SSR (Server-Side Rendering)
+
+**Issue:** Keycloak-js requires browser APIs that aren't available during SSR, causing initialization failures.
+
+**Fix in `angular.json`:** Remove SSR configuration from the build options:
+
+```json
+{
+  "architect": {
+    "build": {
+      "options": {
+        "scripts": []
+        // Remove these lines:
+        // "server": "src/main.server.ts",
+        // "outputMode": "server",
+        // "ssr": { "entry": "src/server.ts" }
+      }
+    }
+  }
+}
+```
+
+**Fix in `src/app/app.config.ts`:** Remove hydration provider:
+
+```typescript
+// Remove this import:
+// import { provideClientHydration, withEventReplay } from '@angular/platform-browser';
+
+export const appConfig: ApplicationConfig = {
+  providers: [
+    provideZoneChangeDetection({ eventCoalescing: true }),
+    provideRouter(routes)
+    // Remove: provideClientHydration(withEventReplay())
+  ]
+};
+```
+
+#### 2. Include Assets in Build
+
+**Issue:** Angular 19 only copies files from `public/` by default, but `silent-check-sso.html` is in `src/assets/`.
+
+**Fix in `angular.json`:**
+
+```json
+"assets": [
+  {
+    "glob": "**/*",
+    "input": "public"
+  },
+  {
+    "glob": "**/*",
+    "input": "src/assets",
+    "output": "assets"
+  }
+],
+```
+
+#### 3. Handle Keycloak-js CommonJS Module
+
+**Issue:** Keycloak-js is a CommonJS module that doesn't bundle correctly with Angular's ESM build system.
+
+**Solution: Load from CDN** in `src/index.html`:
+
+```html
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/x-icon" href="favicon.ico">
+  <script src="https://cdn.jsdelivr.net/npm/keycloak-js@26.0.0/dist/keycloak.min.js"></script>
+</head>
+```
+
+**Update `angular.json`:**
+
+```json
+"allowedCommonJsDependencies": [
+  "keycloak-js"
+]
+```
+
+**Remove from `package.json`:**
+
+```json
+{
+  "dependencies": {
+    "keycloak-angular": "^16.0.0"
+    // Remove: "keycloak-js": "^26.0.0"
+  }
+}
+```
+
+**Create `src/typings.d.ts`:**
+
+```typescript
+declare global {
+  interface Window {
+    Keycloak: any;
+  }
+}
+
+export {};
+```
+
+#### 4. Fix App Initialization
+
+**Issue:** Keycloak needs to initialize before Angular app starts.
+
+**Fix in `src/app/app.config.ts`:**
+
+```typescript
+import { ApplicationConfig, provideZoneChangeDetection, APP_INITIALIZER } from '@angular/core';
+import { provideRouter } from '@angular/router';
+import { provideHttpClient, withInterceptors } from '@angular/common/http';
+import { KeycloakService } from 'keycloak-angular';
+import { environment } from '../environments/environment';
+import { routes } from './app.routes';
+import { authInterceptor } from './interceptors/auth.interceptor';
+
+function initializeKeycloak(keycloak: KeycloakService) {
+  return () => keycloak.init({
+    config: {
+      url: environment.keycloak.url,
+      realm: environment.keycloak.realm,
+      clientId: environment.keycloak.clientId
+    },
+    initOptions: {
+      onLoad: 'check-sso',
+      checkLoginIframe: false
+    }
+  });
+}
+
+export const appConfig: ApplicationConfig = {
+  providers: [
+    provideZoneChangeDetection({ eventCoalescing: true }),
+    provideRouter(routes),
+    provideHttpClient(withInterceptors([authInterceptor])),
+    KeycloakService,
+    {
+      provide: APP_INITIALIZER,
+      useFactory: initializeKeycloak,
+      multi: true,
+      deps: [KeycloakService]
+    }
+  ]
+};
+```
+
+**Update `src/main.ts`:**
+
+```typescript
+import { bootstrapApplication } from '@angular/platform-browser';
+import { appConfig } from './app/app.config';
+import { AppComponent } from './app/app.component';
+
+bootstrapApplication(AppComponent, appConfig)
+  .catch((err) => console.error(err));
+```
+
+### B. Keycloak Configuration Fixes
+
+#### 1. Realm Configuration (`keycloak/realm-config.json`)
+
+**Deprecated Fields - Update these:**
+
+```json
+{
+  "rememberMe": true,  // Changed from "rememberMeAllowed"
+
+  // Remove these deprecated fields entirely:
+  // "bruteForceDetectionEnabled": true,
+  // "loginMaximumDuration": 3600,
+  // "maxLoginAttempts": 5,
+  // "minimumInterval": 60,
+  // "waitIncrementSeconds": 120,
+  // "maxTimeIncrementSeconds": 900
+
+  "clients": [
+    {
+      "clientId": "angular-app",
+      "publicClient": true,  // Changed from "clientType": "public"
+      // ...
+    },
+    {
+      "clientId": "dotnet-api",
+      "publicClient": false,  // Changed from "clientType": "confidential"
+      // ...
+    }
+  ]
+}
+```
+
+**Note:** Brute force protection settings are now configured via the Keycloak Admin Console under **Realm Settings → Security Defenses → Brute Force Detection**.
+
+#### 2. Docker Compose Keycloak Configuration
+
+**Fix in `docker-compose.yml`:**
+
+```yaml
+keycloak:
+  image: quay.io/keycloak/keycloak:26.0
+  environment:
+    KC_HOSTNAME: localhost
+    KC_HTTP_ENABLED: "true"
+    KC_HOSTNAME_STRICT: "false"
+    KC_FEATURES: organization  # Changed from "organizations" (singular!)
+```
+
+**Remove deprecated `version` field** from the top of `docker-compose.yml`:
+
+```yaml
+# Remove this line:
+# version: '3.8'
+
+services:
+  # ...
+```
+
+### C. OAuth2-Proxy Configuration Fixes
+
+**Fix in `oauth2-proxy/oauth2-proxy.cfg`:**
+
+```ini
+# Updated property names for v7.6.0
+provider = "oidc"  # Changed from "openid-connect"
+
+http_address = ":4180"  # Changed from "http_bind_address"
+
+email_domains = ["*"]  # Changed from "email_domain"
+
+# Remove this deprecated field:
+# set_xauthority = true
+
+# Add this for dev (allows hostname mismatch between Docker internal/external)
+insecure_oidc_skip_issuer_verification = true
+```
+
+### D. Nginx Configuration Fixes
+
+**Fix in `nginx/nginx.conf`:**
+
+```nginx
+log_format main '$remote_addr - $remote_user [$time_local] "$request" '
+                '$status $body_bytes_sent "$http_referer" '  # Changed from $body_size
+                '"$http_user_agent"';
+```
+
+### E. Docker Compose Path Corrections
+
+**Fix in `docker-compose.yml`:**
+
+If your Angular directory is named `app-angular` instead of `angular-app`, update:
+
+```yaml
+nginx:
+  volumes:
+    - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    - ./app-angular/dist/app-angular/browser:/usr/share/nginx/html:ro  # Updated path
+```
+
+**Dockerfile location:** Ensure the Dockerfile is in `dotnet-backend/MyApi/Dockerfile`, not `dotnet-backend/Dockerfile`:
+
+```yaml
+dotnet-backend:
+  build:
+    context: ./dotnet-backend/MyApi
+    dockerfile: Dockerfile
+```
+
+### F. Build Commands
+
+After making these changes, rebuild the Angular app:
+
+```bash
+cd app-angular
+npm install
+ng build --configuration production
+```
+
+Then restart all services:
+
+```bash
+docker compose down
+docker compose up -d
+```
+
+### G. Common Error Messages After Update
+
+| Error | Cause | Solution |
+|---|---|---|
+| `Keycloak is not a function` | keycloak-js not loaded from CDN | Check that `<script>` tag is in `index.html` before `</head>` |
+| `unknown provider type: openid-connect` | OAuth2-Proxy v7+ uses "oidc" | Change `provider = "oidc"` in oauth2-proxy.cfg |
+| `bruteForceDetectionEnabled not recognized` | Field deprecated in Keycloak 26 | Remove from realm-config.json |
+| `clientType not recognized` | Field deprecated in Keycloak 26 | Replace with `publicClient: true/false` |
+| `organizations is an unrecognized feature` | Typo in feature name | Change to `organization` (singular) |
+| `unknown "body_size" variable` | Invalid nginx variable | Change to `$body_bytes_sent` |
+| `rewrite or internal redirection cycle` | Build output path mismatch | Verify nginx volume mount points to correct dist directory |
 
 ---
 
