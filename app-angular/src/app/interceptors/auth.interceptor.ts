@@ -24,9 +24,10 @@ export const authInterceptor: HttpInterceptorFn = (req, next) => {
 
     // updateToken(30) refreshes the token if it will expire within 30 seconds.
     // This prevents sending an expired token to the backend.
+    // Note: getToken() returns a Promise, so we chain it with switchMap.
     return from(keycloakService.updateToken(30)).pipe(
-      switchMap(() => {
-        const token = keycloakService.getToken();
+      switchMap(() => from(keycloakService.getToken())),
+      switchMap((token) => {
         const authReq = req.clone({
           setHeaders: {
             'Authorization': `Bearer ${token}`

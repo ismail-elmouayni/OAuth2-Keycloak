@@ -1,43 +1,50 @@
 using System.Linq.Expressions;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // ---------------------------------------------------------------
 // JWT Bearer Authentication
 //
-// This tells ASP.NET Core to look for an "Authorization: Bearer <token>"
-// header on every request. It then validates the token by:
-//   1. Fetching Keycloak's public keys from the well-known endpoint
-//   2. Verifying the token's cryptographic signature
-//   3. Checking the issuer and expiration
+// Challenge: Keycloak advertises "localhost:8080" as its issuer (for browser access),
+// but this backend runs inside Docker and must reach Keycloak via "keycloak:8080".
+//
+// Solution: Manually configure the OIDC metadata retrieval to use the internal
+// Docker hostname, while still accepting tokens with the localhost issuer.
 // ---------------------------------------------------------------
+
+// Internal URL for fetching OIDC config (reachable from inside Docker)
+var keycloakInternalAuthority = builder.Configuration["Keycloak:Authority"]
+    ?? "http://keycloak:8080/realms/tutorial-realm";
+
+// External issuer URL that appears in tokens (what the browser sees)
+const string keycloakExternalIssuer = "http://localhost:8080/realms/tutorial-realm";
+
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
-        // Keycloak's realm URL. ASP.NET Core will automatically fetch
-        // signing keys from: {Authority}/.well-known/openid-configuration
-        options.Authority = builder.Configuration["Keycloak:Authority"];
-
-        // Only disable HTTPS for local development!
+        // Don't set Authority - we'll configure metadata manually
         options.RequireHttpsMetadata = false;
+
+        // Explicitly set the metadata address to the internal Docker URL
+        options.MetadataAddress = $"{keycloakInternalAuthority}/.well-known/openid-configuration";
+
+        // Use a custom backchannel handler that rewrites localhost URLs to internal Docker URLs
+        options.BackchannelHttpHandler = new RewriteJwksHandler(keycloakInternalAuthority);
 
         options.TokenValidationParameters = new Microsoft.IdentityModel.Tokens.TokenValidationParameters
         {
             ValidateIssuer = true,
-            ValidIssuers = new[] { builder.Configuration["Keycloak:Authority"] },
-            // Keycloak tokens may not include an 'aud' claim by default
+            // Accept tokens from the external issuer (localhost) that browsers see
+            ValidIssuers = new[] { keycloakExternalIssuer, keycloakInternalAuthority },
             ValidateAudience = false,
             ValidateIssuerSigningKey = true,
         };
 
         // ---------------------------------------------------------------
         // Map Keycloak's nested role structure to ASP.NET's flat role claims.
-        //
-        // Keycloak token:  { "realm_access": { "roles": ["admin", "developer"] } }
-        // ASP.NET expects: Claim(ClaimTypes.Role, "admin"), Claim(ClaimTypes.Role, "developer")
-        //
-        // This mapping enables [Authorize(Roles = "admin")] to work correctly.
         // ---------------------------------------------------------------
         options.Events = new JwtBearerEvents
         {
@@ -93,3 +100,37 @@ app.UseAuthorization();
 app.MapControllers();
 
 app.Run();
+
+// ---------------------------------------------------------------
+// Custom HTTP handler that rewrites localhost URLs to internal Docker URLs
+// when fetching JWKS (signing keys) from Keycloak.
+// ---------------------------------------------------------------
+public class RewriteJwksHandler : HttpClientHandler
+{
+    private readonly string _internalAuthority;
+
+    public RewriteJwksHandler(string internalAuthority)
+    {
+        _internalAuthority = internalAuthority;
+    }
+
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        // Rewrite localhost URLs to internal Docker URLs
+        if (request.RequestUri != null &&
+            request.RequestUri.Host == "localhost" &&
+            request.RequestUri.Port == 8080)
+        {
+            var internalUri = new Uri(_internalAuthority);
+            var newUri = new UriBuilder(request.RequestUri)
+            {
+                Host = internalUri.Host,
+                Port = internalUri.Port
+            }.Uri;
+            request.RequestUri = newUri;
+        }
+
+        return base.SendAsync(request, cancellationToken);
+    }
+}

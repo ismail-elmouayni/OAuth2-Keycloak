@@ -21,6 +21,6 @@ export class ApiService {
  }
 
  getAdminData(): Observable<{message : string}> {
-    return this.http.get<{message : string}>(`${this.apiUrl}/api/admin-data`);
+    return this.http.get<{message : string}>(`${this.apiUrl}/api/user/admin-data`);
  }
 }

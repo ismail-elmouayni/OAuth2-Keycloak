@@ -1,1 +1,3 @@
 .vs/POC-Keycloak/*
+.vs/*
+.claude/settings.local.json

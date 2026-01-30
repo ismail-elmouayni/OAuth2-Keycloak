@@ -86,10 +86,9 @@ This tutorial walks you through building a complete authentication and authoriza
 │                                                                    │
 │  ┌──────────────────┐      ┌─────────────────────────────────┐    │
 │  │  GET /           │      │  GET /api/*                      │    │
-│  │  Serve Angular   │      │  1. auth_request → OAuth2-Proxy │    │
-│  │  static files    │      │  2. Valid? → forward to backend  │    │
-│  └──────────────────┘      │  3. Invalid? → return 401       │    │
-│                             └─────────────────────────────────┘    │
+│  │  Serve Angular   │      │  Forward directly to backend     │    │
+│  │  static files    │      │  (Backend validates JWT token)   │    │
+│  └──────────────────┘      └─────────────────────────────────┘    │
 └────────┬────────────────────────────┬───────────────────────────────┘
          │                            │
          ▼                            ▼
@@ -528,6 +527,35 @@ Create the file `keycloak/realm-config.json`:
             "webOrigins": [
                 "http://localhost",
                 "http://localhost:4200"
+            ],
+            "protocolMappers": [
+                {
+                    "name": "realm-roles",
+                    "protocol": "openid-connect",
+                    "protocolMapper": "oidc-usermodel-realm-role-mapper",
+                    "consentRequired": false,
+                    "config": {
+                        "multivalued": "true",
+                        "userinfo.token.claim": "true",
+                        "id.token.claim": "true",
+                        "access.token.claim": "true",
+                        "claim.name": "realm_access.roles",
+                        "jsonType.label": "String"
+                    }
+                },
+                {
+                    "name": "groups",
+                    "protocol": "openid-connect",
+                    "protocolMapper": "oidc-group-membership-mapper",
+                    "consentRequired": false,
+                    "config": {
+                        "full.path": "false",
+                        "userinfo.token.claim": "true",
+                        "id.token.claim": "true",
+                        "access.token.claim": "true",
+                        "claim.name": "groups"
+                    }
+                }
             ]
         },
         {
@@ -1451,9 +1479,10 @@ export const authInterceptor: HttpInterceptorFn = (req, next) => {
 
     // updateToken(30) refreshes the token if it will expire within 30 seconds.
     // This prevents sending an expired token to the backend.
+    // Note: getToken() returns a Promise, so we chain it with switchMap.
     return from(keycloakService.updateToken(30)).pipe(
-      switchMap(() => {
-        const token = keycloakService.getToken();
+      switchMap(() => from(keycloakService.getToken())),
+      switchMap((token) => {
         const authReq = req.clone({
           setHeaders: {
             'Authorization': `Bearer ${token}`
@@ -2179,38 +2208,47 @@ Replace `Program.cs`:
 
 ```csharp
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // ---------------------------------------------------------------
 // JWT Bearer Authentication
 //
-// This tells ASP.NET Core to look for an "Authorization: Bearer <token>"
-// header on every request. It then validates the token by:
-//   1. Fetching Keycloak's public keys from the well-known endpoint
-//   2. Verifying the token's cryptographic signature
-//   3. Checking the issuer and expiration
+// Challenge: Keycloak advertises "localhost:8080" as its issuer (for browser access),
+// but this backend runs inside Docker and must reach Keycloak via "keycloak:8080".
+//
+// Solution: Manually configure the OIDC metadata retrieval to use the internal
+// Docker hostname, while still accepting tokens with the localhost issuer.
 // ---------------------------------------------------------------
+
+// Internal URL for fetching OIDC config (reachable from inside Docker)
+var keycloakInternalAuthority = builder.Configuration["Keycloak:Authority"]
+    ?? "http://keycloak:8080/realms/tutorial-realm";
+
+// External issuer URL that appears in tokens (what the browser sees)
+const string keycloakExternalIssuer = "http://localhost:8080/realms/tutorial-realm";
+
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
-        // Keycloak's realm URL. ASP.NET Core will automatically fetch
-        // signing keys from: {Authority}/.well-known/openid-configuration
-        options.Authority = builder.Configuration["Keycloak:Authority"];
-
-        // Only disable HTTPS for local development!
+        // Don't set Authority - we'll configure metadata manually
         options.RequireHttpsMetadata = false;
+
+        // Explicitly set the metadata address to the internal Docker URL
+        options.MetadataAddress = $"{keycloakInternalAuthority}/.well-known/openid-configuration";
+
+        // Use a custom backchannel handler that rewrites localhost URLs to internal Docker URLs
+        options.BackchannelHttpHandler = new RewriteJwksHandler(keycloakInternalAuthority);
 
         options.TokenValidationParameters = new Microsoft.IdentityModel.Tokens.TokenValidationParameters
         {
             ValidateIssuer = true,
-            ValidIssuers = new[] { builder.Configuration["Keycloak:Authority"] },
-
-            // Keycloak tokens may not include an 'aud' claim by default
+            // Accept tokens from the external issuer (localhost) that browsers see
+            ValidIssuers = new[] { keycloakExternalIssuer, keycloakInternalAuthority },
             ValidateAudience = false,
-
-            ValidateSigningKey = true,
-            ValidateExpirationTime = true
+            ValidateIssuerSigningKey = true,
         };
 
         // ---------------------------------------------------------------
@@ -2275,6 +2313,46 @@ app.UseAuthorization();
 app.MapControllers();
 
 app.Run();
+
+// ---------------------------------------------------------------
+// Custom HTTP handler that rewrites localhost URLs to internal Docker URLs
+// when fetching JWKS (signing keys) from Keycloak.
+//
+// Why is this needed?
+// - Keycloak's OIDC discovery returns URLs with "localhost:8080" (for browser access)
+// - But this backend runs inside Docker where "localhost" doesn't reach Keycloak
+// - This handler intercepts JWKS fetch requests and rewrites them to use the
+//   internal Docker hostname "keycloak:8080"
+// ---------------------------------------------------------------
+public class RewriteJwksHandler : HttpClientHandler
+{
+    private readonly string _internalAuthority;
+
+    public RewriteJwksHandler(string internalAuthority)
+    {
+        _internalAuthority = internalAuthority;
+    }
+
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        // Rewrite localhost URLs to internal Docker URLs
+        if (request.RequestUri != null &&
+            request.RequestUri.Host == "localhost" &&
+            request.RequestUri.Port == 8080)
+        {
+            var internalUri = new Uri(_internalAuthority);
+            var newUri = new UriBuilder(request.RequestUri)
+            {
+                Host = internalUri.Host,
+                Port = internalUri.Port
+            }.Uri;
+            request.RequestUri = newUri;
+        }
+
+        return base.SendAsync(request, cancellationToken);
+    }
+}
 ```
 
 ---
@@ -2470,54 +2548,24 @@ ENTRYPOINT ["dotnet", "MyApi.dll"]
 
 ## 9. Step 5 — OAuth2-Proxy Configuration
 
-**What is OAuth2-Proxy?** OAuth2-Proxy is a reverse proxy that validates OAuth2/OIDC tokens. It sits between your reverse proxy (Nginx) and your backend, acting as a security checkpoint.
+**What is OAuth2-Proxy?** OAuth2-Proxy is a reverse proxy that can validate OAuth2/OIDC tokens and handle browser-based OAuth flows.
 
-**Why use OAuth2-Proxy?**
-In production systems, you should validate tokens at multiple layers (defense-in-depth):
-1. **Frontend validation** - Quick client-side checks (not secure, can be bypassed)
-2. **OAuth2-Proxy validation** - First server-side check (prevents most attacks)
-3. **Backend validation** - Final check in your application code
+**Architecture Note: Why we bypass OAuth2-Proxy for API calls**
 
-**How OAuth2-Proxy works:**
-```
-┌─────────────────────────────────────────────────────────────┐
-│  1. Nginx receives API request with Bearer token            │
-│     GET /api/user/profile                                   │
-│     Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5...       │
-└────────────────────┬────────────────────────────────────────┘
-                     │
-                     ▼
-┌─────────────────────────────────────────────────────────────┐
-│  2. Nginx calls OAuth2-Proxy via auth_request               │
-│     Internal request to: http://oauth2-proxy:4180/oauth2/auth│
-└────────────────────┬────────────────────────────────────────┘
-                     │
-                     ▼
-┌─────────────────────────────────────────────────────────────┐
-│  3. OAuth2-Proxy validates the token:                       │
-│     - Extracts token from Authorization header              │
-│     - Fetches Keycloak's public keys (JWKS)                 │
-│     - Verifies token signature (RSA256)                     │
-│     - Checks expiration time                                │
-│     - Validates issuer matches Keycloak realm               │
-└────────────────────┬────────────────────────────────────────┘
-                     │
-        ┌────────────┴────────────┐
-        │                         │
-        ▼                         ▼
-   [VALID]                   [INVALID]
-  HTTP 200                   HTTP 401
-        │                         │
-        │                         │
-        ▼                         ▼
-┌──────────────┐         ┌──────────────┐
-│ Nginx        │         │ Nginx        │
-│ forwards to  │         │ returns 401  │
-│ backend      │         │ to client    │
-└──────────────┘         └──────────────┘
-```
+In this tutorial, API token validation is handled directly by the ASP.NET Core backend instead of OAuth2-Proxy. Here's why:
 
-**Configuration explained line-by-line:**
+1. **Hostname mismatch problem**: Keycloak advertises `localhost:8080` as its issuer (for browser access), but OAuth2-Proxy runs inside Docker where `localhost` doesn't reach Keycloak. When OAuth2-Proxy tries to fetch JWKS keys to verify tokens, it fails with "connection refused".
+
+2. **Backend solves this**: The ASP.NET Core backend uses a custom `RewriteJwksHandler` that intercepts JWKS fetch requests and rewrites `localhost:8080` URLs to `keycloak:8080` (the internal Docker hostname).
+
+3. **Still secure**: JWT tokens are cryptographically verified using Keycloak's public keys. The backend validates the signature, issuer, and expiration before accepting any request.
+
+**When to use OAuth2-Proxy:**
+- Browser-based OAuth login flows (not used in this tutorial since Angular handles login via keycloak-js)
+- Server-side applications that need OAuth2-Proxy's session management
+- Environments where all services use consistent hostnames
+
+**Configuration:**
 
 Create `oauth2-proxy/oauth2-proxy.cfg`:
 
@@ -2525,39 +2573,49 @@ Create `oauth2-proxy/oauth2-proxy.cfg`:
 # ============================================================
 # OAuth2-Proxy Configuration
 #
-# Role: Validate Bearer tokens against Keycloak before
-#       allowing requests to reach the ASP.NET Core backend.
-#
-# Used by Nginx via auth_request directive.
+# Note: In this tutorial, API token validation is handled by
+# the ASP.NET Core backend directly. OAuth2-Proxy is included
+# for completeness and can be used for browser-based OAuth flows.
 # ============================================================
 
 # Identity provider type
-provider = "openid-connect"
+provider = "oidc"
 
 # Client credentials (must match the oauth2-proxy-client in Keycloak)
-# Set the secret via the OAUTH2_PROXY_CLIENT_SECRET environment variable
-# or hardcode it here for quick local testing.
 client_id     = "oauth2-proxy-client"
 client_secret = "oauth2-proxy-secret-change-in-production"
 
-# Keycloak realm URL — OAuth2-Proxy fetches JWKS from here
+# Keycloak realm URL — OAuth2-Proxy fetches OIDC config from here
 oidc_issuer_url = "http://keycloak:8080/realms/tutorial-realm"
+
+# Skip issuer verification (Keycloak advertises localhost but we access via Docker hostname)
+insecure_oidc_skip_issuer_verification = true
 
 # Cookie secret for session encryption.
 # Must be exactly 16, 24, or 32 bytes.
-# CHANGE THIS for production — it protects session cookies.
+# CHANGE THIS for production!
 cookie_secret = "this-is-a-32-char-secret-key!!!!"
 
 # Port to listen on
-http_bind_address = ":4180"
+http_address = ":4180"
 
 # Accept users from any email domain.
 # In production, restrict this to your organization's domain.
-email_domain = ["*"]
+email_domains = ["*"]
 
 # Forward authentication headers to upstream
-set_xauthority = true
 set_authorization_header = true
+
+# ============================================================
+# JWT Bearer Token Settings (if using OAuth2-Proxy for API validation)
+#
+# These settings would enable direct JWT validation, but due to
+# the localhost/Docker hostname mismatch, we let the backend
+# handle API token validation instead.
+# ============================================================
+# skip_jwt_bearer_tokens = true
+# oidc_email_claim = "email"
+# oidc_groups_claim = "groups"
 ```
 
 **Line-by-line breakdown:**
@@ -2624,36 +2682,37 @@ API Request Flow:
                      ▼
 ┌─────────────────────────────────────────────────────────────┐
 │  Nginx: location /api/ matches!                             │
-│  Step 1: Execute auth_request /_oauth2_auth                 │
+│  Forward directly to ASP.NET Core backend                   │
 └────────────────────┬────────────────────────────────────────┘
                      │
                      ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  Internal request to OAuth2-Proxy:                          │
-│  GET http://oauth2-proxy:4180/oauth2/auth                   │
-│  (Authorization header is forwarded)                        │
+│ Backend receives:                                           │
+│ GET http://dotnet-backend:5000/api/user/profile            │
+│ Authorization: Bearer (original token)                      │
+│ Host: localhost                                             │
+│ X-Real-IP: 172.18.0.1                                      │
+└────────────────────┬────────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────────┐
+│ ASP.NET Core JWT Validation:                                │
+│ 1. Fetch JWKS from Keycloak (via RewriteJwksHandler)       │
+│ 2. Verify token signature using public key                  │
+│ 3. Validate issuer (localhost:8080 accepted)               │
+│ 4. Extract claims and map roles                             │
 └────────────────────┬────────────────────────────────────────┘
                      │
         ┌────────────┴────────────┐
         │                         │
         ▼                         ▼
-   [200 OK]                  [401 Unauthorized]
+   [Token Valid]            [Token Invalid]
         │                         │
         ▼                         ▼
 ┌──────────────┐         ┌──────────────────────┐
-│ Step 2:      │         │ Return 401 to client │
-│ proxy_pass   │         │ with JSON error      │
-│ to backend   │         └──────────────────────┘
-└──────┬───────┘
-       │
-       ▼
-┌─────────────────────────────────────────┐
-│ Backend receives:                        │
-│ GET http://dotnet-backend:5000/api/...  │
-│ Authorization: Bearer (original token)   │
-│ Host: localhost                          │
-│ X-Real-IP: 172.18.0.1                   │
-└─────────────────────────────────────────┘
+│ Return user  │         │ Return 401           │
+│ profile data │         │ Unauthorized         │
+└──────────────┘         └──────────────────────┘
 ```
 
 Create `nginx/nginx.conf`:
@@ -2715,65 +2774,25 @@ http {
         }
 
         # ----------------------------------------------------------
-        # API Routes — Protected by OAuth2-Proxy
+        # API Routes — Protected by ASP.NET Core JWT Validation
         #
-        # Every request to /api/* goes through this flow:
-        #   1. auth_request sends the request to /_oauth2_auth
-        #   2. OAuth2-Proxy validates the Bearer token
-        #   3. If 200 (valid): forward to ASP.NET Core backend
-        #   4. If 401 (invalid): return error to client
+        # The backend validates Bearer tokens directly against Keycloak.
+        # This is secure: tokens are cryptographically verified using
+        # Keycloak's public keys (JWKS).
+        #
+        # Note: We bypass OAuth2-Proxy for API routes because of a
+        # hostname mismatch issue: Keycloak advertises "localhost:8080"
+        # in tokens, but OAuth2-Proxy runs inside Docker where localhost
+        # doesn't reach Keycloak. The backend handles this with a custom
+        # HTTP handler that rewrites URLs (see Program.cs).
         # ----------------------------------------------------------
         location /api/ {
-            # Step 1: Validate the Bearer token via OAuth2-Proxy
-            auth_request /_oauth2_auth;
-
-            # Step 2: If validation fails, use our custom error handler
-            error_page 401 = @oauth2_failed;
-
-            # Step 3: Forward the request to the ASP.NET Core backend.
-            # We also pass the Authorization header so the backend can
-            # perform its own token validation (defense-in-depth).
             proxy_pass http://dotnet-backend:5000;
             proxy_set_header Authorization $http_authorization;
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
             proxy_set_header X-Forwarded-Proto $scheme;
-        }
-
-        # ----------------------------------------------------------
-        # Internal Auth Validation Endpoint
-        #
-        # "internal" means this location CANNOT be accessed directly
-        # from outside — only from auth_request directives above.
-        #
-        # It proxies to OAuth2-Proxy's /oauth2/auth endpoint, which
-        # validates the Bearer token and returns 200 or 401.
-        # ----------------------------------------------------------
-        location = /_oauth2_auth {
-            internal;
-
-            proxy_pass http://oauth2-proxy:4180/oauth2/auth;
-
-            # Don't send any request body to the auth endpoint
-            proxy_set_header Content-Length "";
-
-            # Tell OAuth2-Proxy which URI the original request was for
-            proxy_set_header X-Original-URI $request_uri;
-
-            # CRITICAL: Forward the Authorization header so OAuth2-Proxy
-            # can extract and validate the Bearer token
-            proxy_pass_header Authorization;
-        }
-
-        # ----------------------------------------------------------
-        # Auth Failure Handler
-        # Returns a clean JSON error instead of an HTML page
-        # ----------------------------------------------------------
-        location @oauth2_failed {
-            default_type application/json;
-            add_header Content-Type "application/json" always;
-            return 401 '{"error":"Unauthorized","message":"A valid Bearer token is required."}';
         }
     }
 }
@@ -2821,53 +2840,31 @@ Request: GET /main-2FXKYS2T.js
 
 **Why 1 year?** Angular uses content hashing — `main-2FXKYS2T.js` will never change. If the code changes, Angular generates a new filename like `main-ABC123XY.js`. This allows aggressive caching without stale content issues.
 
-**3. `location /api/ { auth_request /_oauth2_auth; }`**
+**3. `location /api/ { proxy_pass http://dotnet-backend:5000; }`**
 
-The **token validation flow** — this is where security happens:
+The **API route** — forwards requests directly to the backend:
 
 ```nginx
 location /api/ {
-    auth_request /_oauth2_auth;  # 1. Sub-request to validate token
-    error_page 401 = @oauth2_failed;  # 2. If validation fails
-    proxy_pass http://dotnet-backend:5000;  # 3. If validation succeeds
-    proxy_set_header Authorization $http_authorization;  # Forward original token
+    proxy_pass http://dotnet-backend:5000;
+    proxy_set_header Authorization $http_authorization;  # Forward the Bearer token
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
 }
 ```
 
-**What `auth_request` does:**
-- Makes an **internal sub-request** to `/_oauth2_auth` BEFORE forwarding to the backend
-- If sub-request returns 200 → continue with `proxy_pass`
-- If sub-request returns 401/403 → trigger `error_page 401`
-- The original request is paused until the sub-request completes
+**Why no OAuth2-Proxy?** In this architecture, token validation is handled entirely by the ASP.NET Core backend. This is because:
+- Keycloak advertises `localhost:8080` URLs in tokens (for browser access)
+- OAuth2-Proxy runs inside Docker where `localhost` doesn't reach Keycloak
+- The backend uses a custom `RewriteJwksHandler` to solve this hostname mismatch
 
-**Key point:** The backend NEVER sees invalid tokens because OAuth2-Proxy blocks them first.
+**Security is maintained:** The backend performs full JWT validation:
+1. Fetches Keycloak's public keys (JWKS) via the rewriting handler
+2. Verifies the token's cryptographic signature
+3. Validates the issuer and expiration
+4. Returns 401 if the token is invalid
 
-**4. `location = /_oauth2_auth { internal; }`**
-
-This is the **authentication endpoint** that validates tokens:
-
-```nginx
-location = /_oauth2_auth {
-    internal;  # CRITICAL: Only accessible via auth_request, not from external clients
-    proxy_pass http://oauth2-proxy:4180/oauth2/auth;
-    proxy_pass_header Authorization;  # Forward the Bearer token
-}
-```
-
-**Why `internal`?** Without it, anyone could call `http://localhost/_oauth2_auth` directly to check if tokens are valid. The `internal` directive makes this location only accessible from within Nginx (via `auth_request`).
-
-**5. `location @oauth2_failed { return 401 '{"error":...}'; }`**
-
-This is a **named location** (indicated by `@`) — used for error handling:
-
-```nginx
-location @oauth2_failed {
-    default_type application/json;
-    return 401 '{"error":"Unauthorized","message":"A valid Bearer token is required."}';
-}
-```
-
-**Why return JSON?** By default, Nginx returns an HTML error page. Since this is an API, Angular expects JSON. This custom handler ensures Angular can parse the error response and show a proper message to the user.
+**Key point:** This is a single-layer validation approach. For production environments with consistent hostnames, you might add OAuth2-Proxy as an additional layer (defense-in-depth).
 
 ### Proxy Headers Explained
 
@@ -3240,8 +3237,11 @@ Organizations are a Keycloak feature for multi-tenant user management.
 | Problem | Likely Cause | Solution |
 |---|---|---|
 | **Login page shows Keycloak's default theme, not custom** | Theme not mounted or wrong name | Verify the volume mount path in docker-compose matches the theme directory name. Restart Keycloak. |
-| **"Groups" section is empty on dashboard** | Groups mapper not configured | Follow Step 8.3.A to add the Group Membership mapper to the `angular-app` client. Log out and back in so a new token is issued. |
-| **API calls return 401 Unauthorized** | OAuth2-Proxy cannot validate the token | Check that `oidc_issuer_url` in `oauth2-proxy.cfg` matches the realm URL. Verify Keycloak is reachable from the Docker network. |
+| **"Roles" shows "No roles assigned"** | Missing protocol mapper for roles | Add `realm-roles` protocol mapper to `angular-app` client in `realm-config.json`. See Section 13.1.H. |
+| **"Groups" section is empty on dashboard** | Missing protocol mapper for groups | Add `groups` protocol mapper to `angular-app` client in `realm-config.json`. See Section 13.1.H. |
+| **API calls return 401 with `Bearer [object Promise]`** | Interceptor not awaiting getToken() | Fix `auth.interceptor.ts` to wrap `getToken()` with `from()`. See Section 13.1.H. |
+| **OAuth2-Proxy: "connection refused" to localhost:8080** | Docker hostname mismatch | OAuth2-Proxy can't reach `localhost` from inside Docker. Use backend JWT validation instead. See Section 13.1.H. |
+| **Backend 401 with JWKS fetch failure** | Backend can't fetch Keycloak's public keys | Add `RewriteJwksHandler` to `Program.cs` to rewrite localhost URLs. See Section 13.1.H. |
 | **Angular shows blank page** | Build output not found by Nginx | Ensure you ran `ng build --configuration production` and the `dist/angular-app/browser/` directory exists. |
 | **"Keycloak initialization failed"** | Angular cannot reach Keycloak | Verify Keycloak is running on port 8080. Check browser console for CORS errors. |
 | **Backend returns 500** | JWT validation failure in ASP.NET Core | Check `appsettings.json` Authority URL matches Keycloak's realm URL. Look at backend logs: `docker compose logs dotnet-backend` |
@@ -3574,6 +3574,121 @@ docker compose up -d
 | `organizations is an unrecognized feature` | Typo in feature name | Change to `organization` (singular) |
 | `unknown "body_size" variable` | Invalid nginx variable | Change to `$body_bytes_sent` |
 | `rewrite or internal redirection cycle` | Build output path mismatch | Verify nginx volume mount points to correct dist directory |
+
+### H. Authentication Flow Fixes
+
+These fixes address critical issues with token validation in the Docker environment.
+
+#### 1. Protocol Mappers for ID Token (`realm-config.json`)
+
+**Issue:** By default, Keycloak doesn't include `realm_access.roles` or `groups` in the ID token. The Angular frontend reads claims from the ID token, resulting in "No roles assigned" and "No groups in token".
+
+**Fix:** Add protocol mappers to the `angular-app` client:
+
+```json
+{
+  "clientId": "angular-app",
+  "protocolMappers": [
+    {
+      "name": "realm-roles",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-usermodel-realm-role-mapper",
+      "config": {
+        "multivalued": "true",
+        "id.token.claim": "true",
+        "access.token.claim": "true",
+        "claim.name": "realm_access.roles",
+        "jsonType.label": "String"
+      }
+    },
+    {
+      "name": "groups",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-group-membership-mapper",
+      "config": {
+        "full.path": "false",
+        "id.token.claim": "true",
+        "access.token.claim": "true",
+        "claim.name": "groups"
+      }
+    }
+  ]
+}
+```
+
+#### 2. HTTP Interceptor Promise Fix (`auth.interceptor.ts`)
+
+**Issue:** `keycloakService.getToken()` returns a Promise in keycloak-angular, but the original code used it synchronously, resulting in `Authorization: Bearer [object Promise]`.
+
+**Fix:** Chain the Promise with `switchMap`:
+
+```typescript
+return from(keycloakService.updateToken(30)).pipe(
+  switchMap(() => from(keycloakService.getToken())),  // <-- Added from() wrapper
+  switchMap((token) => {
+    const authReq = req.clone({
+      setHeaders: { 'Authorization': `Bearer ${token}` }
+    });
+    return next(authReq);
+  })
+);
+```
+
+#### 3. Backend JWT Validation with URL Rewriting (`Program.cs`)
+
+**Issue:** Keycloak advertises `localhost:8080` URLs in its OIDC metadata (for browser access), but the ASP.NET Core backend runs inside Docker where `localhost` doesn't reach Keycloak. Token validation fails when trying to fetch JWKS keys.
+
+**Fix:** Add a custom HTTP handler that rewrites localhost URLs to internal Docker URLs:
+
+```csharp
+options.BackchannelHttpHandler = new RewriteJwksHandler(keycloakInternalAuthority);
+
+// At the end of Program.cs:
+public class RewriteJwksHandler : HttpClientHandler
+{
+    private readonly string _internalAuthority;
+
+    public RewriteJwksHandler(string internalAuthority)
+    {
+        _internalAuthority = internalAuthority;
+    }
+
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (request.RequestUri?.Host == "localhost" && request.RequestUri.Port == 8080)
+        {
+            var internalUri = new Uri(_internalAuthority);
+            request.RequestUri = new UriBuilder(request.RequestUri)
+            {
+                Host = internalUri.Host,
+                Port = internalUri.Port
+            }.Uri;
+        }
+        return base.SendAsync(request, cancellationToken);
+    }
+}
+```
+
+#### 4. Simplified Nginx Configuration
+
+**Issue:** OAuth2-Proxy has the same localhost/Docker hostname mismatch problem when validating Bearer tokens.
+
+**Fix:** Bypass OAuth2-Proxy for API routes and let the backend handle JWT validation:
+
+```nginx
+# Instead of auth_request to OAuth2-Proxy:
+location /api/ {
+    proxy_pass http://dotnet-backend:5000;
+    proxy_set_header Authorization $http_authorization;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+This is still secure because the backend performs full JWT validation using Keycloak's JWKS keys.
 
 ---
 
